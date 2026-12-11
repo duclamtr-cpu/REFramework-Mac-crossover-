@@ -3,6 +3,8 @@
 #include <unordered_set>
 #include <stacktrace>
 #include <cstring>
+#include <vector>
+#include <algorithm>
 #include <wrl/client.h>
 
 #include <spdlog/spdlog.h>
@@ -232,8 +234,85 @@ static void release_refcount_probe(HeldRefcountProbe& probe) {
     probe.held_refcount = 0;
 }
 
+// Returns the PE module that contains addr, or nullptr if addr is not inside any loaded PE image.
+static HMODULE module_containing(const void* addr) {
+    HMODULE mod = nullptr;
+
+    if (addr == nullptr ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)addr, &mod)) {
+        return nullptr;
+    }
+
+    return mod;
+}
+
+// Modules whose code a genuine D3D12/DXGI COM object (or a D3DMetal wrapper of one) can live in.
+// Filled once from the probe object plus the system graphics DLLs.
+static std::vector<HMODULE> s_wine_com_modules{};
+
+static void init_wine_com_modules(IUnknown* probe_object) {
+    s_wine_com_modules.clear();
+
+    auto add = [](HMODULE m) {
+        if (m != nullptr && std::find(s_wine_com_modules.begin(), s_wine_com_modules.end(), m) == s_wine_com_modules.end()) {
+            s_wine_com_modules.push_back(m);
+        }
+    };
+
+    for (const auto name : {"d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11.dll"}) {
+        add(GetModuleHandleA(name));
+    }
+
+    if (probe_object != nullptr && !IsBadReadPtr(probe_object, sizeof(void*))) {
+        const auto vtable = *(void***)probe_object;
+
+        if (vtable != nullptr && !IsBadReadPtr(vtable, 3 * sizeof(void*))) {
+            add(module_containing(vtable));
+            add(module_containing(vtable[1])); // AddRef
+        }
+    }
+
+    spdlog::info("Wine: {} trusted COM modules for command queue probing", s_wine_com_modules.size());
+}
+
+static bool is_trusted_com_module(HMODULE m) {
+    return m != nullptr && std::find(s_wine_com_modules.begin(), s_wine_com_modules.end(), m) != s_wine_com_modules.end();
+}
+
+// Only call AddRef/Release on something that actually looks like a COM object from a graphics DLL.
+// Calling "AddRef" through a random pointer can jump into arbitrary code (e.g. a lock acquire)
+// and hang forever without raising an exception -- which is what froze DMC5 under Sikarugir/D3DMetal.
+static bool looks_like_graphics_com_object(IUnknown* candidate) {
+    if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vtable = *(void***)candidate;
+
+    if (vtable == nullptr || IsBadReadPtr(vtable, 3 * sizeof(void*))) {
+        return false;
+    }
+
+    if (!is_trusted_com_module(module_containing(vtable))) {
+        return false;
+    }
+
+    // QueryInterface, AddRef, Release must all be code in a trusted module
+    for (auto i = 0; i < 3; ++i) {
+        if (!is_trusted_com_module(module_containing(vtable[i]))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static bool matches_refcount_probe(IUnknown* candidate, const HeldRefcountProbe& probe) {
     if (!probe.valid || candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    if (!looks_like_graphics_com_object(candidate)) {
         return false;
     }
 
@@ -263,6 +342,10 @@ static uint32_t scan_for_refcount_match(void* object, const HeldRefcountProbe& p
         }
 
         auto data = *(IUnknown**)base;
+
+        if (looks_like_graphics_com_object(data)) {
+            spdlog::info("Wine: probing candidate at offset 0x{:x} ({:x})", i, (uintptr_t)data);
+        }
 
         if (matches_refcount_probe(data, probe)) {
             return i;
@@ -582,6 +665,10 @@ bool D3D12Hook::hook() {
 
     const auto wine = is_wine_on_macos();
     auto command_queue_refcount_probe = wine ? hold_refcount_probe(command_queue) : HeldRefcountProbe{};
+
+    if (wine) {
+        init_wine_com_modules(command_queue);
+    }
     utility::ScopeGuard refcount_guard{[&]() {
         release_refcount_probe(command_queue_refcount_probe);
     }};
@@ -606,6 +693,7 @@ bool D3D12Hook::hook() {
 
     // Wine/D3DMetal: the queue may be stored under a different (wrapped) pointer, identify it by refcount
     if (s_command_queue_offset == 0 && wine) {
+        spdlog::info("Wine: direct pointer scan found nothing, trying refcount scan");
         s_command_queue_offset = scan_for_refcount_match(swap_chain1, command_queue_refcount_probe);
 
         if (s_command_queue_offset != 0) {
@@ -633,6 +721,7 @@ bool D3D12Hook::hook() {
     // Scan throughout the swapchain for a valid pointer to scan through
     // this is usually only necessary for Proton
     if (s_command_queue_offset == 0) {
+        spdlog::info("Trying nested (Proton-style) command queue scan");
         bool should_break = false;
 
         for (auto base = 0; base < 512 * sizeof(void*); base += sizeof(void*)) {
