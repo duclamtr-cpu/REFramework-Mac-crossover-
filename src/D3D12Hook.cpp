@@ -4,6 +4,7 @@
 #include <stacktrace>
 #include <cstring>
 #include <vector>
+#include <string>
 #include <algorithm>
 #include <wrl/client.h>
 
@@ -273,6 +274,53 @@ static void init_wine_com_modules(IUnknown* probe_object) {
     }
 
     spdlog::info("Wine: {} trusted COM modules for command queue probing", s_wine_com_modules.size());
+}
+
+
+static std::string module_name_of(const void* addr) {
+    const auto mod = module_containing(addr);
+
+    if (mod == nullptr) {
+        return "-";
+    }
+
+    char path[MAX_PATH]{};
+    GetModuleFileNameA(mod, path, MAX_PATH);
+    const char* base = strrchr(path, '\\');
+    return base != nullptr ? std::string{base + 1} : std::string{path};
+}
+
+// Diagnostic dump for Wine/D3DMetal: what does each pointer-sized slot of an object hold?
+// Only reads memory; never calls anything through the pointers.
+static void wine_dump_object_slots(const char* label, void* object, size_t bytes) {
+    spdlog::info("Wine dump [{}] @ {:x}", label, (uintptr_t)object);
+
+    for (size_t i = 0; i < bytes; i += sizeof(void*)) {
+        const auto base = (uintptr_t)object + i;
+
+        if (IsBadReadPtr((void*)base, sizeof(void*))) {
+            spdlog::info("  +{:x}: <unreadable, stop>", i);
+            break;
+        }
+
+        const auto value = *(uintptr_t*)base;
+
+        if (value == 0 || IsBadReadPtr((void*)value, sizeof(void*))) {
+            continue;
+        }
+
+        const auto self_mod = module_name_of((void*)value);
+        const auto vtable = *(void***)value;
+        std::string vt_mod = "-";
+        std::string addref_mod = "-";
+
+        if (vtable != nullptr && !IsBadReadPtr(vtable, 3 * sizeof(void*))) {
+            vt_mod = module_name_of(vtable);
+            addref_mod = module_name_of(vtable[1]);
+        }
+
+        spdlog::info("  +{:x}: {:x} self={} vtable={:x} vt_mod={} addref_mod={}", i, value, self_mod, (uintptr_t)vtable, vt_mod, addref_mod);
+    }
 }
 
 static bool is_trusted_com_module(HMODULE m) {
@@ -668,6 +716,19 @@ bool D3D12Hook::hook() {
 
     if (wine) {
         init_wine_com_modules(command_queue);
+
+        for (auto m : s_wine_com_modules) {
+            char path[MAX_PATH]{};
+            GetModuleFileNameA(m, path, MAX_PATH);
+            spdlog::info("Wine: trusted module {}", path);
+        }
+
+        const auto cq_vtable = *(void***)command_queue;
+        spdlog::info("Wine: our command queue {:x} vtable={:x} vt_mod={} addref_mod={}",
+            (uintptr_t)command_queue, (uintptr_t)cq_vtable, module_name_of(cq_vtable), module_name_of(cq_vtable[1]));
+        spdlog::info("Wine: our command queue refcount (held) = {}", command_queue_refcount_probe.held_refcount);
+
+        wine_dump_object_slots("swapchain1", swap_chain1, COMMAND_QUEUE_SCAN_BYTES);
     }
     utility::ScopeGuard refcount_guard{[&]() {
         release_refcount_probe(command_queue_refcount_probe);
