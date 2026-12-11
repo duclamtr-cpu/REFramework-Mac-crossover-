@@ -49,6 +49,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Drop local test-release tags (they break MakeCommitHash's tag parsing)
+        shell: pwsh
+        run: git tag -l "mac*" | ForEach-Object { git tag -d $_ }
+
       - name: Audit direct struct field access
         run: |
           pip install libclang
