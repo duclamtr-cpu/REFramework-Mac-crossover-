@@ -1181,7 +1181,9 @@ void REFramework::on_post_present_d3d12() {
         auto& hook = get_d3d12_hook();
         auto command_queue = hook->get_command_queue();
 
-        m_d3d12.graphics_memory->Commit(command_queue);
+        if (command_queue != nullptr) {
+            m_d3d12.graphics_memory->Commit(command_queue);
+        }
     }
     
     for (auto& mod : m_mods->get_mods()) {

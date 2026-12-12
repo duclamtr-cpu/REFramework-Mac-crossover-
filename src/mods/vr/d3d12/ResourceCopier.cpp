@@ -114,6 +114,11 @@ void ResourceCopier::execute() {
         }
         
         auto command_queue = g_framework->get_d3d12_hook()->get_command_queue();
+        if (command_queue == nullptr) {
+            // No usable queue (e.g. Wine/D3DMetal validation failed): drop this batch instead of crashing
+            this->has_commands = false;
+            return;
+        }
         command_queue->ExecuteCommandLists(1, (ID3D12CommandList* const*)this->cmd_list.GetAddressOf());
         command_queue->Signal(this->fence.Get(), ++this->fence_value);
         this->fence->SetEventOnCompletion(this->fence_value, this->fence_event);

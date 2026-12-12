@@ -193,6 +193,7 @@ static bool is_wine_on_macos() {
 // AddRef/Release each candidate pointer and see if the count moves by exactly one.
 static constexpr auto COMMAND_QUEUE_SCAN_BYTES = 512 * sizeof(void*);
 static intptr_t s_wine_cq_delta = 0; // (our queue pointer) - (raw pointer found in the swapchain)
+static void** s_wine_cq_vtable = nullptr; // vtable of a genuine D3D12 command queue under D3DMetal
 
 struct HeldRefcountProbe {
     IUnknown* object{};
@@ -878,6 +879,8 @@ bool D3D12Hook::hook() {
         if (s_wine_cq_delta != 0) {
             spdlog::info("Wine command queue delta: 0x{:X}", (uintptr_t)s_wine_cq_delta);
         }
+
+        s_wine_cq_vtable = *(void***)command_queue;
     }
 
     //utility::ThreadSuspender suspender{};
@@ -1026,6 +1029,39 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     // Wine/D3DMetal: adjust the raw swapchain pointer by the delta computed in hook() (no COM calls)
     if (s_wine_cq_delta != 0) {
         d3d12->m_command_queue = (ID3D12CommandQueue*)((uintptr_t)d3d12->m_command_queue + s_wine_cq_delta);
+    }
+
+    // Wine/D3DMetal: make sure what we derived really is a D3D12 command queue before REFramework
+    // submits work to it. Submitting to a wrong object can corrupt D3DMetal state and crash the game later.
+    if (s_wine_cq_vtable != nullptr) {
+        static bool s_logged_ok = false;
+        static int s_bad_logs = 0;
+        static const bool s_no_overlay = GetFileAttributesA("reframework\\mac_no_overlay") != INVALID_FILE_ATTRIBUTES;
+        auto q = (uintptr_t)d3d12->m_command_queue;
+        const bool readable = q != 0 && !IsBadReadPtr((void*)q, sizeof(void*));
+        void** vt = readable ? *(void***)q : nullptr;
+
+        if (s_no_overlay) {
+            if (!s_logged_ok) {
+                spdlog::warn("Wine: mac_no_overlay present, skipping all REFramework D3D12 rendering");
+                s_logged_ok = true;
+            }
+            d3d12->m_command_queue = nullptr;
+        } else if (vt != s_wine_cq_vtable) {
+            if (s_bad_logs++ < 5) {
+                spdlog::error("Wine: derived command queue {:x} has vtable {:x}, expected {:x}; skipping REFramework rendering this frame",
+                    q, (uintptr_t)vt, (uintptr_t)s_wine_cq_vtable);
+                for (size_t off = 0; off < 0x60; off += sizeof(void*)) {
+                    const auto slot = (uintptr_t)swap_chain + off;
+                    if (IsBadReadPtr((void*)slot, sizeof(void*))) break;
+                    spdlog::error("  game swapchain +{:x}: {:x}", off, *(uintptr_t*)slot);
+                }
+            }
+            d3d12->m_command_queue = nullptr;
+        } else if (!s_logged_ok) {
+            spdlog::info("Wine: derived game command queue {:x} looks valid (vtable matches)", q);
+            s_logged_ok = true;
+        }
     }
 
     if (d3d12->m_swapchain_0 == nullptr) {
