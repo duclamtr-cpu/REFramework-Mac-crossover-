@@ -189,6 +189,37 @@ static inline void SafeRelease(T*& res)
     res = nullptr;
 }
 
+// Deferred release for vertex/index buffers that get replaced while growing.
+// The GPU (or a translation layer such as D3DMetal on macOS) may still reference the old buffer
+// from a frame in flight, so keep it alive for a while instead of releasing it immediately.
+struct ImGui_ImplDX12_DeferredRelease { ID3D12Resource* res; UINT release_at_frame; };
+static ImVector<ImGui_ImplDX12_DeferredRelease> g_dx12_deferred_releases;
+static constexpr UINT IMGUI_DX12_DEFER_FRAMES = 16;
+
+static void ImGui_ImplDX12_DeferRelease(ID3D12Resource*& res, UINT current_frame)
+{
+    if (res != nullptr)
+        g_dx12_deferred_releases.push_back({ res, current_frame + IMGUI_DX12_DEFER_FRAMES });
+    res = nullptr;
+}
+
+static void ImGui_ImplDX12_ProcessDeferredReleases(UINT current_frame, bool release_all)
+{
+    for (int i = 0; i < g_dx12_deferred_releases.Size; )
+    {
+        auto& e = g_dx12_deferred_releases[i];
+        if (release_all || (int)(current_frame - e.release_at_frame) >= 0)
+        {
+            e.res->Release();
+            g_dx12_deferred_releases.erase(g_dx12_deferred_releases.Data + i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+}
+
 // Render function
 void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandList* command_list)
 {
@@ -207,12 +238,14 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     bd->frameIndex = bd->frameIndex + 1;
     ImGui_ImplDX12_RenderBuffers* fr = &bd->pFrameResources[bd->frameIndex % bd->numFramesInFlight];
+    ImGui_ImplDX12_ProcessDeferredReleases(bd->frameIndex, false);
 
     // Create and grow vertex/index buffers if needed
     if (fr->VertexBuffer == nullptr || fr->VertexBufferSize < draw_data->TotalVtxCount)
     {
-        SafeRelease(fr->VertexBuffer);
-        fr->VertexBufferSize = draw_data->TotalVtxCount + 5000;
+        ImGui_ImplDX12_DeferRelease(fr->VertexBuffer, bd->frameIndex);
+        // Grow generously so reallocations (and the old-buffer lifetime problem) are rare
+        fr->VertexBufferSize = ImMax(draw_data->TotalVtxCount * 2, 100000);
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_UPLOAD;
         props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
@@ -232,8 +265,8 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     }
     if (fr->IndexBuffer == nullptr || fr->IndexBufferSize < draw_data->TotalIdxCount)
     {
-        SafeRelease(fr->IndexBuffer);
-        fr->IndexBufferSize = draw_data->TotalIdxCount + 10000;
+        ImGui_ImplDX12_DeferRelease(fr->IndexBuffer, bd->frameIndex);
+        fr->IndexBufferSize = ImMax(draw_data->TotalIdxCount * 2, 200000);
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_UPLOAD;
         props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
@@ -804,6 +837,7 @@ void    ImGui_ImplDX12_InvalidateDeviceObjects()
         SafeRelease(fr->IndexBuffer);
         SafeRelease(fr->VertexBuffer);
     }
+    ImGui_ImplDX12_ProcessDeferredReleases(0, true);
 }
 
 #ifndef IMGUI_DISABLE_OBSOLETE_FUNCTIONS

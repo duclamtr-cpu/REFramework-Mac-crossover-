@@ -86,6 +86,13 @@ jobs:
           7z a ${{github.workspace}}/VR.zip ${{github.workspace}}/scripts
           7z rn ${{github.workspace}}/VR.zip scripts reframework/autorun
 
+      - name: Upload PDB
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
+        with:
+          name: PDB
+          path: ${{github.workspace}}/build/bin/REFramework/*.pdb
+          if-no-files-found: warn
+
       - name: Upload REFramework
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
         with:
