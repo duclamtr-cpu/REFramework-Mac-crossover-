@@ -487,7 +487,11 @@ REFramework::REFramework(HMODULE reframework_module)
         }
     }
 
-    LooseTextureLoader::get().early_initialize();
+    if (GetFileAttributesA("reframework\\mac_disable_ltl") == INVALID_FILE_ATTRIBUTES) {
+        LooseTextureLoader::get().early_initialize();
+    } else {
+        spdlog::warn("LooseTextureLoader early init skipped (mac_disable_ltl)");
+    }
 
     if (gi.tdb_ver() >= 81) {
         FaultyFileDetector::early_init();

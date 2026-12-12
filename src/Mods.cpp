@@ -1,3 +1,7 @@
+#include <fstream>
+#include <algorithm>
+#include <vector>
+#include <string>
 #include <spdlog/spdlog.h>
 
 #include <sdk/GameIdentity.hpp>
@@ -85,6 +89,39 @@ Mods::Mods() {
     m_mods.emplace_back(APIProxy::get());
     m_mods.emplace_back(PluginLoader::get());
     m_mods.emplace_back(ScriptRunner::get());
+
+    // Troubleshooting aid (used for macOS/D3DMetal bring-up): mods named one per line in
+    // reframework\mac_disable_mods.txt (next to the game exe) are not loaded at all.
+    if (std::ifstream disable_file{"reframework\\mac_disable_mods.txt"}; disable_file) {
+        std::vector<std::string> disabled{};
+
+        for (std::string line; std::getline(disable_file, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+
+            if (!line.empty()) {
+                disabled.push_back(line);
+            }
+        }
+
+        std::erase_if(m_mods, [&](const auto& mod) {
+            const auto name = std::string{mod->get_name()};
+            const bool off = std::find(disabled.begin(), disabled.end(), name) != disabled.end();
+
+            if (off) {
+                spdlog::warn("[Mods] {} disabled by mac_disable_mods.txt", name);
+            }
+
+            return off;
+        });
+    }
+
+    std::string loaded{};
+    for (const auto& mod : m_mods) {
+        loaded += std::string{mod->get_name()} + " ";
+    }
+    spdlog::info("[Mods] Loaded mods: {}", loaded);
 }
 
 std::optional<std::string> Mods::on_initialize() const {
