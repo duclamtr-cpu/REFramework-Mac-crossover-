@@ -752,6 +752,30 @@ bool D3D12Hook::hook() {
         }
     }
 
+    // Wine/D3DMetal (seen with Sikarugir): the swapchain stores a pointer INTO our queue object
+    // (an inner sub-object, e.g. queue + 0x58), not the queue pointer itself. Match that interior
+    // pointer by address range only -- no calls through it -- and let s_wine_cq_delta map it back.
+    if (s_command_queue_offset == 0 && wine) {
+        constexpr uintptr_t WINE_CQ_INTERIOR_RANGE = 0x400;
+        const auto cq = (uintptr_t)command_queue;
+
+        for (auto i = 0; i < COMMAND_QUEUE_SCAN_BYTES; i += sizeof(void*)) {
+            const auto base = (uintptr_t)swap_chain1 + i;
+
+            if (IsBadReadPtr((void*)base, sizeof(void*))) {
+                break;
+            }
+
+            const auto data = *(uintptr_t*)base;
+
+            if (data > cq && data < cq + WINE_CQ_INTERIOR_RANGE) {
+                s_command_queue_offset = i;
+                spdlog::info("Wine: found interior command queue pointer at offset {:x} (queue + 0x{:x})", i, data - cq);
+                break;
+            }
+        }
+    }
+
     // Wine/D3DMetal: the queue may be stored under a different (wrapped) pointer, identify it by refcount
     if (s_command_queue_offset == 0 && wine) {
         spdlog::info("Wine: direct pointer scan found nothing, trying refcount scan");
