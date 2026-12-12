@@ -245,7 +245,7 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     {
         ImGui_ImplDX12_DeferRelease(fr->VertexBuffer, bd->frameIndex);
         // Grow generously so reallocations (and the old-buffer lifetime problem) are rare
-        fr->VertexBufferSize = ImMax(draw_data->TotalVtxCount * 2, 100000);
+        fr->VertexBufferSize = (draw_data->TotalVtxCount * 2 > 100000 ? draw_data->TotalVtxCount * 2 : 100000);
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_UPLOAD;
         props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
@@ -266,7 +266,7 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     if (fr->IndexBuffer == nullptr || fr->IndexBufferSize < draw_data->TotalIdxCount)
     {
         ImGui_ImplDX12_DeferRelease(fr->IndexBuffer, bd->frameIndex);
-        fr->IndexBufferSize = ImMax(draw_data->TotalIdxCount * 2, 200000);
+        fr->IndexBufferSize = (draw_data->TotalIdxCount * 2 > 200000 ? draw_data->TotalIdxCount * 2 : 200000);
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_UPLOAD;
         props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
