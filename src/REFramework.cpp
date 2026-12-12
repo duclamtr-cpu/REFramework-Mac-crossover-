@@ -254,6 +254,13 @@ try {
     spdlog::error("ldr_notification_callback: Unknown exception occurred");
 }
 
+
+// Troubleshooting switches for macOS/D3DMetal bring-up: presence of reframework\<name> disables a core feature.
+static bool mac_switch(const char* name) {
+    const std::string path = std::string{"reframework\\"} + name;
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 REFramework::REFramework(HMODULE reframework_module)
     : m_game_module{GetModuleHandle(0)}
     , m_logger{spdlog::basic_logger_mt("REFramework", (get_persistent_dir("re2_framework_log.txt")).string(), true)}
@@ -303,7 +310,11 @@ REFramework::REFramework(HMODULE reframework_module)
     const auto pre_allocated_buffer = (uintptr_t)AllocateBuffer((LPVOID)halfway_module); // minhook function
     spdlog::info("Preallocated buffer: {:x}", pre_allocated_buffer);
 
-    IntegrityCheckBypass::fix_virtual_protect();
+    if (!mac_switch("mac_no_vp")) {
+        IntegrityCheckBypass::fix_virtual_protect();
+    } else {
+        spdlog::warn("VirtualProtect hook skipped (mac_no_vp)");
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -727,6 +738,12 @@ REFramework::REFramework(HMODULE reframework_module)
 }
 
 bool REFramework::hook_d3d11() {
+    if (mac_switch("mac_no_d3d")) {
+        static bool logged = false;
+        if (!logged) { spdlog::warn("D3D hooking skipped (mac_no_d3d)"); logged = true; }
+        return false;
+    }
+
     //if (m_d3d11_hook == nullptr) {
         m_d3d11_hook.reset();
         m_d3d11_hook = std::make_unique<D3D11Hook>();
@@ -759,6 +776,12 @@ bool REFramework::hook_d3d11() {
 }
 
 bool REFramework::hook_d3d12() {
+    if (mac_switch("mac_no_d3d")) {
+        static bool logged = false;
+        if (!logged) { spdlog::warn("D3D hooking skipped (mac_no_d3d)"); logged = true; }
+        return false;
+    }
+
     // windows 7?
     if (LoadLibraryA("d3d12.dll") == nullptr) {
         spdlog::info("d3d12.dll not found, user is probably running Windows 7.");
@@ -1905,7 +1928,7 @@ void REFramework::draw_ui() {
         if (m_last_draw_ui) {
             m_windows_message_hook->window_toggle_cursor(m_cursor_state);
         }
-        m_dinput_hook->acknowledge_input();
+        if (m_dinput_hook) m_dinput_hook->acknowledge_input();
         // ImGui::GetIO().MouseDrawCursor = false;
         return;
     } else {
@@ -1934,9 +1957,9 @@ void REFramework::draw_ui() {
     auto& io = ImGui::GetIO();
 
     if (io.WantCaptureKeyboard) {
-        m_dinput_hook->ignore_input();
+        if (m_dinput_hook) m_dinput_hook->ignore_input();
     } else {
-        m_dinput_hook->acknowledge_input();
+        if (m_dinput_hook) m_dinput_hook->acknowledge_input();
     }
 
     // ImGui::GetIO().MouseDrawCursor = true;
@@ -2320,7 +2343,9 @@ bool REFramework::initialize() {
 
     initialize_windows_message_hook();
 
-    if (m_first_frame) {
+    if (mac_switch("mac_no_dinput")) {
+        if (m_first_frame) spdlog::warn("DInput hook skipped (mac_no_dinput)");
+    } else if (m_first_frame || m_dinput_hook == nullptr) {
         m_dinput_hook = std::make_unique<DInputHook>(m_wnd);
     } else {
         m_dinput_hook->set_window(m_wnd);
