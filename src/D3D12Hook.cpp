@@ -204,68 +204,58 @@ static bool is_wine_on_macos() {
 // We patch the shared command list vtable so such calls unbind the index buffer instead, and the
 // indexed draws that follow on that command list are skipped (the part simply isn't drawn).
 namespace mac_ib_guard {
+// Zero-sized index/vertex buffer views come from modded meshes with empty parts. Windows drivers
+// treat them as no-ops; D3DMetal crashes or hangs on them. We swap them for views onto a large
+// zero-filled dummy buffer, so the draw stays valid but produces only degenerate triangles.
 using IASetIndexBuffer_t = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, const D3D12_INDEX_BUFFER_VIEW*);
-using DrawIndexedInstanced_t = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
-using Reset_t = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+using IASetVertexBuffers_t = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const D3D12_VERTEX_BUFFER_VIEW*);
 
 static IASetIndexBuffer_t s_orig_set_ib{nullptr};
-static DrawIndexedInstanced_t s_orig_draw_indexed{nullptr};
-static Reset_t s_orig_reset{nullptr};
-static SRWLOCK s_lock = SRWLOCK_INIT;
-static std::unordered_set<void*> s_bad_lists{};
-static std::atomic<int> s_bad_count{0};
-static std::atomic<uint64_t> s_null_views{0};
-static std::atomic<uint64_t> s_skipped_draws{0};
-
-static void mark(ID3D12GraphicsCommandList* list, bool bad) {
-    if (!bad && s_bad_count.load(std::memory_order_relaxed) == 0) {
-        return;
-    }
-    AcquireSRWLockExclusive(&s_lock);
-    if (bad) {
-        if (s_bad_lists.insert(list).second) s_bad_count.fetch_add(1);
-    } else {
-        if (s_bad_lists.erase(list) > 0) s_bad_count.fetch_sub(1);
-    }
-    ReleaseSRWLockExclusive(&s_lock);
-}
-
-static bool is_bad(ID3D12GraphicsCommandList* list) {
-    if (s_bad_count.load(std::memory_order_relaxed) == 0) {
-        return false;
-    }
-    AcquireSRWLockShared(&s_lock);
-    const bool bad = s_bad_lists.contains(list);
-    ReleaseSRWLockShared(&s_lock);
-    return bad;
-}
+static IASetVertexBuffers_t s_orig_set_vb{nullptr};
+static ID3D12Resource* s_dummy{nullptr};
+static D3D12_GPU_VIRTUAL_ADDRESS s_dummy_va{0};
+static constexpr UINT DUMMY_SIZE = 16 * 1024 * 1024;
+static std::atomic<uint64_t> s_fixed_ib{0};
+static std::atomic<uint64_t> s_fixed_vb{0};
 
 static void STDMETHODCALLTYPE set_ib(ID3D12GraphicsCommandList* list, const D3D12_INDEX_BUFFER_VIEW* view) {
     if (view != nullptr && (view->BufferLocation == 0 || view->SizeInBytes == 0)) {
-        const auto n = s_null_views.fetch_add(1);
-        if (n < 10 || (n % 1000) == 0) {
-            spdlog::warn("[MacIBGuard] Empty index buffer view (loc={:x} size={}) on list {:x}, unbinding instead (count {})",
-                view->BufferLocation, view->SizeInBytes, (uintptr_t)list, n + 1);
+        const auto n = s_fixed_ib.fetch_add(1);
+        if (n < 5 || (n % 5000) == 0) {
+            spdlog::warn("[MacIBGuard] Empty index buffer view (loc={:x} size={} fmt={}) -> dummy buffer (count {})",
+                view->BufferLocation, view->SizeInBytes, (int)view->Format, n + 1);
         }
-        mark(list, true);
-        s_orig_set_ib(list, nullptr);
+        D3D12_INDEX_BUFFER_VIEW fixed{s_dummy_va, DUMMY_SIZE, view->Format == DXGI_FORMAT_R32_UINT ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
+        s_orig_set_ib(list, &fixed);
         return;
     }
-    mark(list, false);
     s_orig_set_ib(list, view);
 }
 
-static void STDMETHODCALLTYPE draw_indexed(ID3D12GraphicsCommandList* list, UINT a, UINT b, UINT c, INT d, UINT e) {
-    if (is_bad(list)) {
-        s_skipped_draws.fetch_add(1);
-        return;
+static void STDMETHODCALLTYPE set_vb(ID3D12GraphicsCommandList* list, UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views) {
+    if (views != nullptr && count > 0 && count <= 32) {
+        bool bad = false;
+        for (UINT i = 0; i < count; ++i) {
+            if (views[i].BufferLocation == 0 || views[i].SizeInBytes == 0) { bad = true; break; }
+        }
+        if (bad) {
+            D3D12_VERTEX_BUFFER_VIEW fixed[32];
+            for (UINT i = 0; i < count; ++i) {
+                fixed[i] = views[i];
+                if (fixed[i].BufferLocation == 0 || fixed[i].SizeInBytes == 0) {
+                    fixed[i].BufferLocation = s_dummy_va;
+                    fixed[i].SizeInBytes = DUMMY_SIZE;
+                }
+            }
+            const auto n = s_fixed_vb.fetch_add(1);
+            if (n < 5 || (n % 5000) == 0) {
+                spdlog::warn("[MacIBGuard] Empty vertex buffer view(s) -> dummy buffer (count {})", n + 1);
+            }
+            s_orig_set_vb(list, start, count, fixed);
+            return;
+        }
     }
-    s_orig_draw_indexed(list, a, b, c, d, e);
-}
-
-static HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso) {
-    mark(list, false);
-    return s_orig_reset(list, alloc, pso);
+    s_orig_set_vb(list, start, count, views);
 }
 
 static bool patch_slot(void** vtable, size_t index, void* replacement, void** original) {
@@ -289,6 +279,29 @@ static void install(ID3D12Device* device) try {
         return;
     }
 
+    // Zero-filled dummy buffer (upload heap memory is zero-initialized by the runtime; we also clear it).
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = DUMMY_SIZE;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&s_dummy))) || s_dummy == nullptr) {
+        spdlog::error("[MacIBGuard] Failed to create dummy buffer");
+        return;
+    }
+    void* mapped{nullptr};
+    D3D12_RANGE none{0, 0};
+    if (SUCCEEDED(s_dummy->Map(0, &none, &mapped)) && mapped != nullptr) {
+        memset(mapped, 0, DUMMY_SIZE);
+        s_dummy->Unmap(0, nullptr);
+    }
+    s_dummy_va = s_dummy->GetGPUVirtualAddress();
+
     ID3D12CommandAllocator* alloc{nullptr};
     ID3D12GraphicsCommandList* list{nullptr};
     if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) || alloc == nullptr) {
@@ -297,23 +310,18 @@ static void install(ID3D12Device* device) try {
     }
     if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) || list == nullptr) {
         spdlog::error("[MacIBGuard] Failed to create command list");
-        alloc->Release();
         return;
     }
 
     auto vtable = *(void***)list;
-    spdlog::info("[MacIBGuard] Command list vtable {:x}: IASetIndexBuffer={:x} DrawIndexedInstanced={:x} Reset={:x}",
-        (uintptr_t)vtable, (uintptr_t)vtable[43], (uintptr_t)vtable[13], (uintptr_t)vtable[10]);
+    spdlog::info("[MacIBGuard] Command list vtable {:x}, dummy buffer VA {:x}", (uintptr_t)vtable, s_dummy_va);
 
     const bool ok = patch_slot(vtable, 43, (void*)&set_ib, (void**)&s_orig_set_ib)
-                 && patch_slot(vtable, 13, (void*)&draw_indexed, (void**)&s_orig_draw_indexed)
-                 && patch_slot(vtable, 10, (void*)&reset, (void**)&s_orig_reset);
+                 && patch_slot(vtable, 44, (void*)&set_vb, (void**)&s_orig_set_vb);
 
     spdlog::info("[MacIBGuard] Installed: {}", ok);
     installed = ok;
-
     list->Close();
-    // Keep the list/allocator alive; releasing could free a vtable owned by a per-object wrapper.
 } catch (...) {
     spdlog::error("[MacIBGuard] Exception while installing");
 }
