@@ -1,4 +1,6 @@
 #include <thread>
+#include <filesystem>
+#include <atomic>
 #include <future>
 #include <unordered_set>
 #include <stacktrace>
@@ -194,6 +196,128 @@ static bool is_wine_on_macos() {
 
     return result;
 }
+
+
+// --- Wine/D3DMetal: null index buffer guard ---
+// On Windows, IASetIndexBuffer with a view whose BufferLocation is 0 (e.g. a modded mesh with an
+// empty/missing index buffer) is tolerated by the driver. D3DMetal dereferences it and crashes.
+// We patch the shared command list vtable so such calls unbind the index buffer instead, and the
+// indexed draws that follow on that command list are skipped (the part simply isn't drawn).
+namespace mac_ib_guard {
+using IASetIndexBuffer_t = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, const D3D12_INDEX_BUFFER_VIEW*);
+using DrawIndexedInstanced_t = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
+using Reset_t = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+
+static IASetIndexBuffer_t s_orig_set_ib{nullptr};
+static DrawIndexedInstanced_t s_orig_draw_indexed{nullptr};
+static Reset_t s_orig_reset{nullptr};
+static SRWLOCK s_lock = SRWLOCK_INIT;
+static std::unordered_set<void*> s_bad_lists{};
+static std::atomic<int> s_bad_count{0};
+static std::atomic<uint64_t> s_null_views{0};
+static std::atomic<uint64_t> s_skipped_draws{0};
+
+static void mark(ID3D12GraphicsCommandList* list, bool bad) {
+    if (!bad && s_bad_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    AcquireSRWLockExclusive(&s_lock);
+    if (bad) {
+        if (s_bad_lists.insert(list).second) s_bad_count.fetch_add(1);
+    } else {
+        if (s_bad_lists.erase(list) > 0) s_bad_count.fetch_sub(1);
+    }
+    ReleaseSRWLockExclusive(&s_lock);
+}
+
+static bool is_bad(ID3D12GraphicsCommandList* list) {
+    if (s_bad_count.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    AcquireSRWLockShared(&s_lock);
+    const bool bad = s_bad_lists.contains(list);
+    ReleaseSRWLockShared(&s_lock);
+    return bad;
+}
+
+static void STDMETHODCALLTYPE set_ib(ID3D12GraphicsCommandList* list, const D3D12_INDEX_BUFFER_VIEW* view) {
+    if (view != nullptr && (view->BufferLocation == 0 || view->SizeInBytes == 0)) {
+        const auto n = s_null_views.fetch_add(1);
+        if (n < 10 || (n % 1000) == 0) {
+            spdlog::warn("[MacIBGuard] Empty index buffer view (loc={:x} size={}) on list {:x}, unbinding instead (count {})",
+                view->BufferLocation, view->SizeInBytes, (uintptr_t)list, n + 1);
+        }
+        mark(list, true);
+        s_orig_set_ib(list, nullptr);
+        return;
+    }
+    mark(list, false);
+    s_orig_set_ib(list, view);
+}
+
+static void STDMETHODCALLTYPE draw_indexed(ID3D12GraphicsCommandList* list, UINT a, UINT b, UINT c, INT d, UINT e) {
+    if (is_bad(list)) {
+        s_skipped_draws.fetch_add(1);
+        return;
+    }
+    s_orig_draw_indexed(list, a, b, c, d, e);
+}
+
+static HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso) {
+    mark(list, false);
+    return s_orig_reset(list, alloc, pso);
+}
+
+static bool patch_slot(void** vtable, size_t index, void* replacement, void** original) {
+    DWORD old{};
+    if (!VirtualProtect(&vtable[index], sizeof(void*), PAGE_READWRITE, &old)) {
+        return false;
+    }
+    *original = vtable[index];
+    vtable[index] = replacement;
+    DWORD tmp{};
+    VirtualProtect(&vtable[index], sizeof(void*), old, &tmp);
+    return true;
+}
+
+static void install(ID3D12Device* device) try {
+    static bool installed = false;
+    if (installed || device == nullptr) return;
+
+    if (GetFileAttributesA("reframework\\mac_no_ibguard") != INVALID_FILE_ATTRIBUTES) {
+        spdlog::info("[MacIBGuard] Disabled by reframework\\mac_no_ibguard");
+        return;
+    }
+
+    ID3D12CommandAllocator* alloc{nullptr};
+    ID3D12GraphicsCommandList* list{nullptr};
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) || alloc == nullptr) {
+        spdlog::error("[MacIBGuard] Failed to create command allocator");
+        return;
+    }
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) || list == nullptr) {
+        spdlog::error("[MacIBGuard] Failed to create command list");
+        alloc->Release();
+        return;
+    }
+
+    auto vtable = *(void***)list;
+    spdlog::info("[MacIBGuard] Command list vtable {:x}: IASetIndexBuffer={:x} DrawIndexedInstanced={:x} Reset={:x}",
+        (uintptr_t)vtable, (uintptr_t)vtable[43], (uintptr_t)vtable[13], (uintptr_t)vtable[10]);
+
+    const bool ok = patch_slot(vtable, 43, (void*)&set_ib, (void**)&s_orig_set_ib)
+                 && patch_slot(vtable, 13, (void*)&draw_indexed, (void**)&s_orig_draw_indexed)
+                 && patch_slot(vtable, 10, (void*)&reset, (void**)&s_orig_reset);
+
+    spdlog::info("[MacIBGuard] Installed: {}", ok);
+    installed = ok;
+
+    list->Close();
+    // Keep the list/allocator alive; releasing could free a vtable owned by a per-object wrapper.
+} catch (...) {
+    spdlog::error("[MacIBGuard] Exception while installing");
+}
+} // namespace mac_ib_guard
 
 // --- Wine/D3DMetal command queue lookup helpers (adapted from upstream PR #1589) ---
 //
@@ -593,6 +717,10 @@ bool D3D12Hook::hook() {
     if (FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&command_queue)))) {
         spdlog::error("Failed to create D3D12 Dummy Command Queue");
         return false;
+    }
+
+    if (is_wine_on_macos()) {
+        mac_ib_guard::install(device);
     }
 
     spdlog::info("Creating dummy swapchain");
